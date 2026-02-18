@@ -1,0 +1,17 @@
+menu "MP3 Player Configuration"
+
+    config EXAMPLE_SSP_ENABLED
+        bool "Enable Secure Simple Pairing (SSP)"
+        depends on BT_CLASSIC_ENABLED
+        default y
+        help
+            Enable SSP for pairing. Disable to fall back to Legacy Pairing only.
+
+    config EXAMPLE_PEER_DEVICE_NAME
+        string "Target Bluetooth Device Name"
+        default "WF-C710N"
+        help
+            Bluetooth device name of the A2DP sink to connect to.
+            The ESP32 will discover and connect to this device by name.
+
+endmenu

@@ -1,0 +1,34 @@
+# ESP-IDF build output
+build/
+
+# Generated sdkconfig backup
+sdkconfig.old
+
+# IDF Component Manager
+managed_components/
+dependencies.lock
+
+# Binary and compiled artifacts
+*.bin
+*.elf
+*.map
+*.a
+*.o
+*.d
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
