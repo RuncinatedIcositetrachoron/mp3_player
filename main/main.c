@@ -1,18 +1,32 @@
 /*
  * MP3 Player ESP32 Project
- * Reads audio from SD card and streams via Bluetooth A2DP source.
+ * Reads .mp3 files from SD card, decodes them on-chip via minimp3,
+ * and streams decoded PCM over Bluetooth A2DP source.
  * Based on Espressif a2dp_source and sdspi examples.
  */
+
+/*
+ * Enable the minimp3 implementation (single-header library).
+ * MINIMP3_ONLY_MP3  – strips Layer 1/2 support to save flash.
+ * No explicit MINIMP3_NO_SIMD needed: Xtensa LX6 does not define
+ * any of the SSE/NEON macros that minimp3 looks for.
+ */
+#define MINIMP3_IMPLEMENTATION
+#define MINIMP3_ONLY_MP3
+#include "minimp3.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
+#include <strings.h>
 #include <inttypes.h>
+#include <dirent.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
+#include "freertos/stream_buffer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_system.h"
@@ -42,7 +56,23 @@
 
 #define LOCAL_DEVICE_NAME   "ESP_MP3_PLAYER"
 #define MOUNT_POINT         "/sdcard"
-#define AUDIO_FILE_PATH     MOUNT_POINT "/audio.pcm"
+
+/* MP3 decoder / stream-buffer tunables.
+ * STREAM_BUF_BYTES: FreeRTOS StreamBuffer shared between decode task and
+ *   A2DP callback.  48 KB ≈ 272 ms of stereo 44100-Hz audio – enough
+ *   headroom to hide SD-card sector-read latency spikes without a mutex.
+ * MP3_IN_BUF_BYTES: working buffer for compressed MP3 bytes fed into
+ *   minimp3.  4 KB fits ≥ two worst-case frames (max ~1440 B each).
+ */
+#define STREAM_BUF_BYTES    (48 * 1024)
+/* Larger input buffer = fewer, longer SPI bursts = lower RF duty cycle.
+ * 16 KB holds ~40 frames, so the SPI bus is only active ~once per second. */
+#define MP3_IN_BUF_BYTES    (16 * 1024)
+/* Don't start playback until this many bytes are pre-buffered, so the
+ * A2DP callback always finds data on its first call. */
+#define PCM_PREBUF_BYTES    (16 * 1024)
+#define A2DP_SAMPLE_RATE    44100
+#define A2DP_CHANNELS       2
 
 /* SD SPI pin defaults (overridden by sdkconfig) */
 #ifndef CONFIG_EXAMPLE_PIN_MISO
@@ -127,9 +157,22 @@ static TimerHandle_t s_tmr;
 /* Target device name to connect to (set in Kconfig / sdkconfig.defaults) */
 static const char remote_device_name[] = CONFIG_EXAMPLE_PEER_DEVICE_NAME;
 
-/* SD card audio file handle – read in the data callback */
-static FILE *s_audio_file = NULL;
-static SemaphoreHandle_t s_audio_mutex = NULL;
+/* ============================================================
+ * MP3 decoder state
+ * ============================================================ */
+static mp3dec_t          s_mp3dec;          /* minimp3 decoder context    */
+static FILE             *s_audio_file = NULL;
+static char              s_mp3_path[512];   /* path of the file being decoded */
+
+/* ============================================================
+ * PCM stream buffer  (stereo, 16-bit, 44100 Hz)
+ * Single-producer (mp3_decode_task) / single-consumer (bt_app_a2d_data_cb).
+ * FreeRTOS StreamBuffer is lock-free for this pattern – no mutex needed.
+ * ============================================================ */
+static StreamBufferHandle_t s_stream_buf = NULL;
+
+static TaskHandle_t      s_decode_task = NULL;
+static volatile bool     s_decode_active = false;
 
 /* ============================================================
  * Utility
@@ -219,88 +262,331 @@ static esp_err_t sd_card_init(void)
     return ESP_OK;
 }
 
-/* List the first file on the SD card and log its first line */
-static void sd_card_print_file(const char *path)
+
+
+/* ============================================================
+ * MP3 file discovery
+ * ============================================================ */
+/**
+ * Scan MOUNT_POINT for the first *.mp3 file (case-insensitive).
+ * Returns true and fills s_mp3_path if found.
+ */
+static bool find_mp3_file(void)
 {
-    ESP_LOGI(TAG, "Reading file %s", path);
-    FILE *f = fopen(path, "rb");
-    if (f == NULL) {
-        ESP_LOGW(TAG, "Cannot open %s for reading (file may not exist)", path);
-        return;
+    DIR *dir = opendir(MOUNT_POINT);
+    if (!dir) {
+        ESP_LOGE(TAG, "Cannot open directory %s", MOUNT_POINT);
+        return false;
     }
-    /* Print first 64 bytes as hex so any file type is human-readable */
-    uint8_t buf[64];
-    size_t n = fread(buf, 1, sizeof(buf), f);
-    fclose(f);
-    ESP_LOGI(TAG, "First %u bytes of file:", (unsigned)n);
-    ESP_LOG_BUFFER_HEX(TAG, buf, n);
+
+    struct dirent *entry;
+    bool found = false;
+    while ((entry = readdir(dir)) != NULL) {
+        const char *name = entry->d_name;
+        size_t nlen = strlen(name);
+        if (nlen > 4 && strcasecmp(name + nlen - 4, ".mp3") == 0) {
+            snprintf(s_mp3_path, sizeof(s_mp3_path), "%s/%s", MOUNT_POINT, name);
+            ESP_LOGI(TAG, "Found MP3 file: %s", s_mp3_path);
+            found = true;
+            break;
+        }
+    }
+    closedir(dir);
+    if (!found) {
+        ESP_LOGW(TAG, "No .mp3 files found on %s", MOUNT_POINT);
+    }
+    return found;
 }
 
-/* Open audio file for streaming – called once before BT starts */
-static void sd_audio_open(void)
+/** Open (or reopen) the MP3 file and reset the decoder. */
+static bool mp3_file_open(void)
 {
     if (s_audio_file) {
         fclose(s_audio_file);
         s_audio_file = NULL;
     }
-    s_audio_file = fopen(AUDIO_FILE_PATH, "rb");
-    if (s_audio_file) {
-        ESP_LOGI(TAG, "Opened audio file: %s", AUDIO_FILE_PATH);
-    } else {
-        ESP_LOGW(TAG, "Audio file not found at %s – will stream sine tone instead", AUDIO_FILE_PATH);
+    s_audio_file = fopen(s_mp3_path, "rb");
+    if (!s_audio_file) {
+        ESP_LOGE(TAG, "Cannot open %s", s_mp3_path);
+        return false;
     }
+    mp3dec_init(&s_mp3dec);
+    ESP_LOGI(TAG, "Opened for decoding: %s", s_mp3_path);
+    return true;
+}
+
+/* ============================================================
+ * Sample-rate resampler  (linear interpolation)
+ *
+ * Converts the minimp3 output – which may be mono or stereo at any
+ * standard MPEG sample rate (32000 / 44100 / 48000 Hz and their
+ * MPEG-2.5 halves) – to the 44100 Hz stereo that A2DP requires.
+ *
+ * src        : decoded PCM from minimp3 (interleaved if stereo)
+ * src_frames : samples per channel returned by mp3dec_decode_frame
+ * src_rate   : info.hz from minimp3
+ * src_ch     : info.channels from minimp3 (1 or 2)
+ * dst        : output buffer (must fit dst_max_frames stereo frames)
+ * dst_max_frames: upper bound on output frames
+ *
+ * Returns number of output stereo frames written.
+ * ============================================================ */
+static int resample_to_stereo_44100(const int16_t *src,
+                                     int            src_frames,
+                                     int            src_rate,
+                                     int            src_ch,
+                                     int16_t       *dst,
+                                     int            dst_max_frames)
+{
+    if (src_frames <= 0) return 0;
+
+    /* Fast-path: already 44100 Hz */
+    if (src_rate == A2DP_SAMPLE_RATE) {
+        int n = (src_frames < dst_max_frames) ? src_frames : dst_max_frames;
+        if (src_ch == 2) {
+            memcpy(dst, src, (size_t)n * 2 * sizeof(int16_t));
+        } else {
+            for (int i = 0; i < n; i++) {
+                dst[2*i]   = src[i];
+                dst[2*i+1] = src[i];
+            }
+        }
+        return n;
+    }
+
+    /* General path: linear interpolation */
+    double ratio     = (double)A2DP_SAMPLE_RATE / (double)src_rate;
+    int    out_frames = (int)((double)src_frames * ratio);
+    if (out_frames > dst_max_frames) out_frames = dst_max_frames;
+
+    for (int i = 0; i < out_frames; i++) {
+        double src_pos = (double)i / ratio;
+        int    i0      = (int)src_pos;
+        int    i1      = i0 + 1;
+        if (i1 >= src_frames) i1 = src_frames - 1;
+        double frac    = src_pos - (double)i0;
+
+        int16_t l0, r0, l1, r1;
+        if (src_ch == 2) {
+            l0 = src[2*i0];     r0 = src[2*i0 + 1];
+            l1 = src[2*i1];     r1 = src[2*i1 + 1];
+        } else {
+            l0 = r0 = src[i0];
+            l1 = r1 = src[i1];
+        }
+
+        dst[2*i]   = (int16_t)((double)l0 + frac * ((double)l1 - (double)l0));
+        dst[2*i+1] = (int16_t)((double)r0 + frac * ((double)r1 - (double)r0));
+    }
+    return out_frames;
+}
+
+/* ============================================================
+ * MP3 decode task
+ *
+ * Runs on Core 1 (away from the BT stack on Core 0).
+ * Keeps the PCM ring buffer fed from the decoded MP3 stream.
+ * When the file ends it loops back to the beginning.
+ * Falls back to the sine-tone path if no file was opened.
+ * ============================================================ */
+static void mp3_decode_task(void *arg)
+{
+    /* Heap-allocate the compressed-data input buffer so a large size
+     * doesn't bloat BSS.  16 KB means we only hit the SPI bus roughly
+     * once per second, keeping the RF duty cycle very low. */
+    uint8_t *mp3_in = (uint8_t *)malloc(MP3_IN_BUF_BYTES);
+    if (!mp3_in) {
+        ESP_LOGE(TAG, "OOM allocating mp3_in buffer");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    /* Decoded PCM before/after resampling – modest size, stack is fine */
+    static int16_t pcm_raw[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    static int16_t pcm_out[MINIMP3_MAX_SAMPLES_PER_FRAME * 2];
+
+    /* Offset-based input window: valid compressed data is
+     *   mp3_in[mp3_in_ofs .. mp3_in_ofs + mp3_in_len - 1]
+     * Compaction (memmove) only occurs when the window nears the end of
+     * the buffer, not on every decoded frame. */
+    int mp3_in_ofs = 0;
+    int mp3_in_len = 0;
+
+    mp3dec_frame_info_t info;
+    int mp3_hz = A2DP_SAMPLE_RATE, mp3_ch = 2;
+    static bool reported = false;
+
+    ESP_LOGI(TAG, "MP3 decode task started – pre-buffering %d KB before playback",
+             PCM_PREBUF_BYTES / 1024);
+
+    while (1) {
+        if (!s_audio_file) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        /* --- Refill the compressed input window when it drops below 25% ---
+         *
+         * Compact first (one memmove per ~40 decoded frames instead of one
+         * per frame), then do a single large fread to top up the buffer.
+         * The SPI bus is active only during this block. */
+        if (mp3_in_len < MP3_IN_BUF_BYTES / 4) {
+            if (mp3_in_ofs > 0) {
+                memmove(mp3_in, mp3_in + mp3_in_ofs, (size_t)mp3_in_len);
+                mp3_in_ofs = 0;
+            }
+            size_t want = (size_t)(MP3_IN_BUF_BYTES - mp3_in_len);
+            size_t got  = fread(mp3_in + mp3_in_len, 1, want, s_audio_file);
+            if (got == 0) {
+                ESP_LOGI(TAG, "MP3 EOF, rewinding %s", s_mp3_path);
+                rewind(s_audio_file);
+                mp3dec_init(&s_mp3dec);
+                mp3_in_ofs = 0;
+                mp3_in_len = 0;
+                continue;
+            }
+            mp3_in_len += (int)got;
+        }
+
+        if (mp3_in_len < 4) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+
+        /* --- Decode one MP3 frame --- */
+        int samples = mp3dec_decode_frame(&s_mp3dec,
+                                          mp3_in + mp3_in_ofs, mp3_in_len,
+                                          pcm_raw, &info);
+
+        if (info.frame_bytes > 0) {
+            mp3_in_ofs += info.frame_bytes;
+            mp3_in_len -= info.frame_bytes;
+        } else {
+            /* No frame header found – skip one byte to re-sync */
+            mp3_in_ofs++;
+            mp3_in_len--;
+            continue;
+        }
+
+        if (samples <= 0) continue;
+
+        if (!reported) {
+            ESP_LOGI(TAG, "MP3 stream: %d Hz, %d ch, %d kbps",
+                     info.hz, info.channels, info.bitrate_kbps);
+            if (info.hz != A2DP_SAMPLE_RATE) {
+                ESP_LOGI(TAG, "  -> resampling %d Hz -> %d Hz",
+                         info.hz, A2DP_SAMPLE_RATE);
+            }
+            reported = true;
+        }
+        mp3_hz = info.hz;
+        mp3_ch = info.channels;
+
+        /* --- Resample to 44100 Hz stereo --- */
+        int out_frames = resample_to_stereo_44100(pcm_raw, samples,
+                                                   mp3_hz, mp3_ch,
+                                                   pcm_out,
+                                                   MINIMP3_MAX_SAMPLES_PER_FRAME);
+        if (out_frames <= 0) continue;
+
+        uint32_t out_bytes = (uint32_t)(out_frames * 2 * (int)sizeof(int16_t));
+
+        /* Push to stream buffer – blocks until all bytes fit (no mutex needed). */
+        xStreamBufferSend(s_stream_buf, pcm_out, out_bytes, portMAX_DELAY);
+
+        /* --- Pre-buffer gate ---
+         * Keep the A2DP callback dormant until we have enough data that the
+         * very first callback call will be satisfied without an underrun. */
+        if (!s_decode_active &&
+            xStreamBufferBytesAvailable(s_stream_buf) >= PCM_PREBUF_BYTES) {
+            s_decode_active = true;
+            ESP_LOGI(TAG, "Pre-buffer ready (%d KB), activating playback",
+                     PCM_PREBUF_BYTES / 1024);
+        }
+    }
+    free(mp3_in);
+    vTaskDelete(NULL);
 }
 
 /* ============================================================
  * A2DP data callback
- * Reads raw 16-bit stereo 44100 Hz PCM from the file.
- * Falls back to a 440 Hz sine tone when the file is unavailable
- * or ends (loops the file).
+ *
+ * Reads from the PCM ring buffer that mp3_decode_task fills.
+ * If the ring buffer has not been populated yet (decode task not
+ * running or buffer underrun), falls back to a 440 Hz sine tone so
+ * the A2DP stream stays alive without audible glitches.
  * ============================================================ */
 static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len)
 {
-    if (data == NULL || len < 0) {
+    if (data == NULL || len <= 0) {
         return 0;
     }
 
-    if (s_audio_file) {
-        if (xSemaphoreTake(s_audio_mutex, portMAX_DELAY) == pdTRUE) {
-            size_t got = fread(data, 1, (size_t)len, s_audio_file);
-            if (got < (size_t)len) {
-                /* End of file – rewind and continue */
-                ESP_LOGI(TAG, "Audio file end reached, rewinding");
-                rewind(s_audio_file);
-                size_t remaining = (size_t)len - got;
-                if (remaining > 0) {
-                    fread(data + got, 1, remaining, s_audio_file);
-                }
+    int32_t provided = 0;
+
+    if (s_decode_active && s_stream_buf) {
+        /* Non-blocking receive: grab however many bytes are ready right now.
+         * Align the read to a stereo frame (4 bytes) to keep L/R in phase. */
+        size_t aligned_len = (size_t)len & ~(size_t)3;
+        size_t got = xStreamBufferReceive(s_stream_buf, data, aligned_len, 0);
+        got &= ~(size_t)3; /* ensure we only use whole stereo frames */
+        provided = (int32_t)got;
+
+        if (provided < len) {
+            /* Underrun: fill the remainder with a linear fade from the last
+             * real sample to silence.  A smooth ramp is inaudible; a hard
+             * cut to zero causes a click that accumulates into white noise. */
+            static int16_t s_last_l = 0, s_last_r = 0;
+
+            if (provided >= 4) {
+                const int16_t *pcm = (const int16_t *)data;
+                int last = (int)(provided / 4) - 1;
+                s_last_l = pcm[last * 2];
+                s_last_r = pcm[last * 2 + 1];
             }
-            xSemaphoreGive(s_audio_mutex);
+
+            int16_t *fill        = (int16_t *)(data + provided);
+            int      fill_frames = (int)((len - (size_t)provided) / 4);
+            for (int i = 0; i < fill_frames; i++) {
+                /* Ramp: 1.0 → 0.0 over the gap duration (~3 ms max) */
+                float t        = (fill_frames > 1)
+                                 ? (float)i / (float)(fill_frames - 1)
+                                 : 1.0f;
+                float gain     = 1.0f - t;
+                fill[2 * i]     = (int16_t)((float)s_last_l * gain);
+                fill[2 * i + 1] = (int16_t)((float)s_last_r * gain);
+            }
+
+            if (provided == 0) {
+                s_last_l = s_last_r = 0;
+                ESP_LOGW(BT_AV_TAG, "PCM underrun (buf=%u B)",
+                         (unsigned)xStreamBufferBytesAvailable(s_stream_buf));
+            }
         }
+
         s_pkt_cnt++;
-        if (s_pkt_cnt % 100 == 0) {
-            ESP_LOGI(BT_AV_TAG, "Audio packet count: %"PRIu32, s_pkt_cnt);
+        if (s_pkt_cnt % 500 == 0) {
+            ESP_LOGI(BT_AV_TAG, "A2DP pkts=%"PRIu32" stream_buf=%u B",
+                     s_pkt_cnt,
+                     (unsigned)xStreamBufferBytesAvailable(s_stream_buf));
         }
         return len;
     }
 
-    /* Fallback: 440 Hz sine tone */
+    /* Fallback: 440 Hz sine tone (used when no MP3 file is available) */
     int16_t *p_buf = (int16_t *)data;
     int frames = len / 4;
     static float phase = 0.0f;
-    const float amplitude = 3000.0f;
-    const float freq = 440.0f;
-    const float sample_rate = 44100.0f;
-    const float delta = 2.0f * (float)M_PI * freq / sample_rate;
+    const float amplitude  = 3000.0f;
+    const float freq       = 440.0f;
+    const float delta      = 2.0f * (float)M_PI * freq / 44100.0f;
 
     for (int i = 0; i < frames; i++) {
         int16_t s = (int16_t)(amplitude * sinf(phase));
         p_buf[2 * i]     = s;
         p_buf[2 * i + 1] = s;
         phase += delta;
-        if (phase >= 2.0f * (float)M_PI) {
-            phase -= 2.0f * (float)M_PI;
-        }
+        if (phase >= 2.0f * (float)M_PI) phase -= 2.0f * (float)M_PI;
     }
     return len;
 }
@@ -787,15 +1073,30 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    /* ---- SD card ---- */
+    /* ---- Create PCM stream buffer (lock-free single-producer/consumer) ---- */
+    /* xTriggerLevelBytes=1: xStreamBufferReceive unblocks as soon as any
+     * byte is available (we use timeout=0 in the callback anyway). */
+    s_stream_buf = xStreamBufferCreate(STREAM_BUF_BYTES, 1);
+    if (!s_stream_buf) {
+        ESP_LOGE(TAG, "Failed to create PCM stream buffer (%d bytes)", STREAM_BUF_BYTES);
+    }
+
+    /* ---- SD card + MP3 file ---- */
     if (sd_card_init() == ESP_OK) {
-        /* Print contents of audio file to confirm SD card works */
-        sd_card_print_file(AUDIO_FILE_PATH);
-        /* Open file for streaming */
-        s_audio_mutex = xSemaphoreCreateMutex();
-        sd_audio_open();
+        if (find_mp3_file() && mp3_file_open()) {
+            /* Spawn the decode task on Core 1, away from BT (Core 0) */
+            xTaskCreatePinnedToCore(mp3_decode_task, "mp3_dec",
+                                    32768,   /* 32 KB stack – minimp3 scratch is ~16 KB */
+                                    NULL,
+                                    5,       /* higher than BT tasks */
+                                    &s_decode_task,
+                                    1);      /* Core 1 */
+            ESP_LOGI(TAG, "MP3 decode task created");
+        } else {
+            ESP_LOGW(TAG, "No MP3 file found – will fall back to 440 Hz sine tone");
+        }
     } else {
-        ESP_LOGW(TAG, "SD card not available – will use sine tone fallback");
+        ESP_LOGW(TAG, "SD card not available – will use 440 Hz sine tone fallback");
     }
 
     /* ---- Bluetooth ---- */
