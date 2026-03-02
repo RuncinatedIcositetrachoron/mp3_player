@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "bt_app_core.c"
+idf_component_register(SRCS "bt_audio.c" "mp3_decoder.c" "sd_card.c" "main.c" "bt_app_core.c"
                        INCLUDE_DIRS "."
                        PRIV_REQUIRES bt nvs_flash fatfs sdmmc)
 
