@@ -99,6 +99,20 @@ static uint32_t                     s_pkt_cnt         = 0;
 static esp_avrc_rn_evt_cap_mask_t   s_avrc_peer_rn_cap;
 static TimerHandle_t                s_tmr;
 
+/* ---- Headphone button multi-click detection ---- */
+#define BTN_VOL_STEP        15   /* volume step on 0-127 AVRCP scale   */
+#define BTN_WINDOW_MS       500  /* multi-tap collection window (ms)   */
+static volatile int         s_btn_count = 0;    /* presses in current window      */
+static TimerHandle_t        s_btn_timer = NULL; /* one-shot commit timer          */
+static volatile bool        s_paused    = false;
+static uint8_t              s_avrc_vol  = 25;   /* current absolute volume 0-127  */
+
+/* PLAY_STATUS notification: respond INTERIM when headphone registers, then
+ * CHANGED after every toggle.  We deliberately do NOT advertise this via
+ * esp_avrc_tg_set_rn_evt_cap (which rejects it in source mode), but we
+ * can still respond to inbound REGISTER_NOTIFICATION PDUs directly. */
+static volatile bool s_rn_play_registered = false;
+
 /* ============================================================
  * Forward declarations
  * ============================================================ */
@@ -108,6 +122,8 @@ static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *pa
 static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param);
 static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len);
 static void bt_app_rc_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *param);
+static void bt_app_rc_tg_cb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t *param);
+static void bt_btn_action_hdlr(uint16_t count, void *param);
 static void bt_app_a2d_heart_beat(TimerHandle_t arg);
 static void bt_app_av_sm_hdlr(uint16_t event, void *param);
 static void bt_app_av_state_unconnected_hdlr(uint16_t event, void *param);
@@ -299,6 +315,12 @@ static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len)
     if (!data || len <= 0) return 0;
 
     if (mp3_decoder_is_active() && s_stream_buf) {
+        /* When paused, emit silence without consuming the stream buffer */
+        if (s_paused) {
+            memset(data, 0, (size_t)len);
+            return len;
+        }
+
         /* Align the read length to a stereo frame (4 bytes = 2 × int16_t)
          * to keep left and right channels in phase. */
         size_t aligned_len = (size_t)len & ~(size_t)3;
@@ -580,6 +602,136 @@ static void bt_app_av_state_disconnecting_hdlr(uint16_t event, void *param)
 }
 
 /* ============================================================
+ * Button action handler — runs on bt_app_task (safe BT context).
+ * count is passed in the 'event' field via bt_app_work_dispatch.
+ * count==0 means VOL key was handled inline; just send the RN closure.
+ * ============================================================ */
+static void bt_btn_action_hdlr(uint16_t count, void *param)
+{
+    if (count == 1) {
+        s_paused = !s_paused;
+        ESP_LOGI(TAG_RC, "Button ×1 → %s", s_paused ? "PAUSED" : "RESUMED");
+    } else if (count == 2) {
+        s_avrc_vol = (s_avrc_vol >= BTN_VOL_STEP) ? (uint8_t)(s_avrc_vol - BTN_VOL_STEP) : 0;
+        ESP_LOGI(TAG_RC, "Button ×2 → VOL DOWN %d/127", s_avrc_vol);
+        esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE, s_avrc_vol);
+    } else if (count >= 3) {
+        s_avrc_vol = ((int)s_avrc_vol + BTN_VOL_STEP <= 127) ? (uint8_t)(s_avrc_vol + BTN_VOL_STEP) : 127;
+        ESP_LOGI(TAG_RC, "Button ×3 → VOL UP %d/127", s_avrc_vol);
+        esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE, s_avrc_vol);
+    }
+    /* Close the headphone's pending REGISTER_NOTIFICATION(PLAY_STATUS_CHANGE)
+     * transaction so it can send the next passthrough command. */
+    if (s_rn_play_registered) {
+        esp_avrc_rn_param_t rn_param;
+        rn_param.playback = s_paused ? ESP_AVRC_PLAYBACK_PAUSED
+                                     : ESP_AVRC_PLAYBACK_PLAYING;
+        esp_avrc_tg_send_rn_rsp(ESP_AVRC_RN_PLAY_STATUS_CHANGE,
+                                ESP_AVRC_RN_RSP_CHANGED, &rn_param);
+        s_rn_play_registered = false;
+    }
+}
+
+/* ============================================================
+ * Button multi-click commit — fired BTN_WINDOW_MS after the last press.
+ * Runs on the FreeRTOS timer-daemon task — must NOT call BT stack APIs.
+ * Dispatches work to bt_app_task via bt_app_work_dispatch instead.
+ * ============================================================ */
+static void btn_commit_cb(TimerHandle_t tmr)
+{
+    uint16_t count = (uint16_t)s_btn_count;
+    s_btn_count    = 0;
+    if (count > 0)
+        bt_app_work_dispatch(bt_btn_action_hdlr, count, NULL, 0, NULL);
+}
+
+/* ============================================================
+ * AVRCP target callback
+ *
+ * Receives commands from the headphones (they are AVRCP controller;
+ * we are the target).  Button presses arrive here as passthrough
+ * commands, which we batch into a BTN_WINDOW_MS count window.
+ * ============================================================ */
+static void bt_app_rc_tg_cb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t *param)
+{
+    switch (event) {
+    case ESP_AVRC_TG_CONNECTION_STATE_EVT:
+        ESP_LOGI(TAG_RC, "AVRC TG %s (headphone is AVRCP CT – button presses enabled)",
+                 param->conn_stat.connected ? "connected" : "disconnected");
+        break;
+    case ESP_AVRC_TG_PASSTHROUGH_CMD_EVT: {
+        /* key_state: 0 = pressed, 1 = released – count only press edges */
+        if (param->psth_cmd.key_state != 0) break;
+        if (!s_btn_timer) break;
+
+        uint8_t key = param->psth_cmd.key_code;
+        ESP_LOGI(TAG_RC, "TG button key=0x%02x", key);
+
+        /* VOL_UP / VOL_DOWN act immediately – no multi-click needed.
+         * These run on the BT callback task so esp_avrc calls are safe. */
+        if (key == ESP_AVRC_PT_CMD_VOL_UP) {
+            s_avrc_vol = ((int)s_avrc_vol + BTN_VOL_STEP <= 127)
+                         ? (uint8_t)(s_avrc_vol + BTN_VOL_STEP) : 127;
+            ESP_LOGI(TAG_RC, "VOL_UP key → %d/127", s_avrc_vol);
+            esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE, s_avrc_vol);
+            /* Dispatch PLAY_STATUS CHANGED on bt_app_task (safe context). */
+            bt_app_work_dispatch(bt_btn_action_hdlr, 0, NULL, 0, NULL);
+        } else if (key == ESP_AVRC_PT_CMD_VOL_DOWN) {
+            s_avrc_vol = (s_avrc_vol >= BTN_VOL_STEP)
+                         ? (uint8_t)(s_avrc_vol - BTN_VOL_STEP) : 0;
+            ESP_LOGI(TAG_RC, "VOL_DOWN key → %d/127", s_avrc_vol);
+            esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE, s_avrc_vol);
+            bt_app_work_dispatch(bt_btn_action_hdlr, 0, NULL, 0, NULL);
+        } else {
+            /* All other keys (PLAY, PAUSE, STOP, FORWARD …) feed the
+             * multi-click window: 1 press = pause/resume,
+             * 2 presses = vol down, 3+ presses = vol up */
+            s_btn_count++;
+            ESP_LOGI(TAG_RC, "TG button count=%d", s_btn_count);
+            xTimerReset(s_btn_timer, pdMS_TO_TICKS(10));
+        }
+        break;
+    }
+    case ESP_AVRC_TG_SET_ABSOLUTE_VOLUME_CMD_EVT:
+        s_avrc_vol = param->set_abs_vol.volume;
+        ESP_LOGI(TAG_RC, "TG: absolute volume set to %d", s_avrc_vol);
+        break;
+    case ESP_AVRC_TG_REGISTER_NOTIFICATION_EVT: {
+        esp_avrc_rn_param_t rn_param;
+        memset(&rn_param, 0, sizeof(rn_param));
+        if (param->reg_ntf.event_id == ESP_AVRC_RN_VOLUME_CHANGE) {
+            rn_param.volume = s_avrc_vol;
+            esp_avrc_tg_send_rn_rsp(ESP_AVRC_RN_VOLUME_CHANGE,
+                                    ESP_AVRC_RN_RSP_INTERIM, &rn_param);
+        } else if (param->reg_ntf.event_id == ESP_AVRC_RN_PLAY_STATUS_CHANGE) {
+            /* The headphone registered for play-status changes.
+             * Although we cannot advertise this event via set_rn_evt_cap in
+             * source mode, we CAN still send the response PDU directly.
+             * Respond INTERIM with the current state so the headphone's
+             * pending REGISTER_NOTIFICATION transaction is acknowledged and
+             * it becomes free to send further passthrough commands. */
+            s_rn_play_registered = true;
+            rn_param.playback = s_paused ? ESP_AVRC_PLAYBACK_PAUSED
+                                         : ESP_AVRC_PLAYBACK_PLAYING;
+            esp_avrc_tg_send_rn_rsp(ESP_AVRC_RN_PLAY_STATUS_CHANGE,
+                                    ESP_AVRC_RN_RSP_INTERIM, &rn_param);
+            ESP_LOGI(TAG_RC, "TG: PLAY_STATUS INTERIM sent (%s)",
+                     s_paused ? "PAUSED" : "PLAYING");
+        } else {
+            /* Unknown notification: respond CHANGED immediately to close the
+             * open transaction (INTERIM would keep it pending). */
+            esp_avrc_tg_send_rn_rsp((esp_avrc_rn_event_ids_t)param->reg_ntf.event_id,
+                                    ESP_AVRC_RN_RSP_CHANGED, &rn_param);
+        }
+        break;
+    }
+    default:
+        ESP_LOGD(TAG_RC, "TG unhandled event: %d", event);
+        break;
+    }
+}
+
+/* ============================================================
  * AVRCP controller callback
  *
  * Dispatches all AVRCP events through the work queue so they are
@@ -618,13 +770,22 @@ static void bt_av_volume_changed(void)
 static void bt_av_notify_evt_handler(uint8_t event_id, esp_avrc_rn_param_t *event_parameter)
 {
     switch (event_id) {
-    case ESP_AVRC_RN_VOLUME_CHANGE:
-        ESP_LOGI(TAG_RC, "Volume: %d", event_parameter->volume);
-        /* Nudge volume up by 5 to confirm we received the notification */
-        esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE,
-                                                 event_parameter->volume + 5);
+    case ESP_AVRC_RN_VOLUME_CHANGE: {
+        uint8_t reported = event_parameter->volume;
+        ESP_LOGI(TAG_RC, "RN_VOLUME_CHANGE: headphone vol %d → %d",
+                 s_avrc_vol, reported);
+        /* Use the volume-change notification as a button-press signal:
+         * if the headphone's reported volume moved away from ours, treat
+         * it as a volume-button press and echo the change so the headphone
+         * and our state stay in sync. */
+        if (reported != s_avrc_vol) {
+            s_avrc_vol = reported;
+            /* Confirm the new volume back to the headphone */
+            esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE, s_avrc_vol);
+        }
         bt_av_volume_changed();
         break;
+    }
     default:
         break;
     }
@@ -639,9 +800,12 @@ static void bt_av_hdl_avrc_ct_evt(uint16_t event, void *p_param)
         ESP_LOGI(TAG_RC, "AVRC %s [%02x:%02x:%02x:%02x:%02x:%02x]",
                  rc->conn_stat.connected ? "connected" : "disconnected",
                  b[0],b[1],b[2],b[3],b[4],b[5]);
-        if (rc->conn_stat.connected)
+        if (rc->conn_stat.connected) {
             esp_avrc_ct_send_get_rn_capabilities_cmd(TL_GET_CAPS);
-        else
+            /* Push our initial volume to the headphone immediately. */
+            esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE, s_avrc_vol);
+            ESP_LOGI(TAG_RC, "AVRC connected – set initial volume %d/127", s_avrc_vol);
+        } else
             s_avrc_peer_rn_cap.bits = 0;
         break;
     }
@@ -689,13 +853,37 @@ static void bt_av_hdl_stack_evt(uint16_t event, void *p_param)
     esp_bt_gap_set_device_name(LOCAL_DEVICE_NAME);
     esp_bt_gap_register_callback(bt_app_gap_cb);
 
-    /* Initialise AVRCP controller */
+    /* Initialise AVRCP controller (we send volume commands to headphones) */
     esp_avrc_ct_init();
     esp_avrc_ct_register_callback(bt_app_rc_ct_cb);
+
+    /* Initialise AVRCP target (we receive button press commands from headphones) */
+    esp_avrc_tg_init();
+    esp_avrc_tg_register_callback(bt_app_rc_tg_cb);
     esp_avrc_rn_evt_cap_mask_t evt_set = {0};
     esp_avrc_rn_evt_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET,
                                        &evt_set, ESP_AVRC_RN_VOLUME_CHANGE);
+    /* Only VOLUME_CHANGE is permitted for an A2DP source TG. */
     ESP_ERROR_CHECK(esp_avrc_tg_set_rn_evt_cap(&evt_set));
+
+    /* Register the passthrough commands we accept.
+     * Without this the BT stack silently rejects incoming commands
+     * and never calls bt_app_rc_tg_cb with PASSTHROUGH_CMD_EVT. */
+    esp_avrc_psth_bit_mask_t psth_set;
+    memset(&psth_set, 0, sizeof(psth_set));
+    esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &psth_set, ESP_AVRC_PT_CMD_PLAY);
+    esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &psth_set, ESP_AVRC_PT_CMD_PAUSE);
+    esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &psth_set, ESP_AVRC_PT_CMD_STOP);
+    esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &psth_set, ESP_AVRC_PT_CMD_VOL_UP);
+    esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &psth_set, ESP_AVRC_PT_CMD_VOL_DOWN);
+    esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &psth_set, ESP_AVRC_PT_CMD_FORWARD);
+    esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &psth_set, ESP_AVRC_PT_CMD_BACKWARD);
+    esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &psth_set, ESP_AVRC_PT_CMD_MUTE);
+    ESP_ERROR_CHECK(esp_avrc_tg_set_psth_cmd_filter(ESP_AVRC_PSTH_FILTER_SUPPORTED_CMD, &psth_set));
+
+    /* One-shot 500 ms timer for button multi-click commit */
+    s_btn_timer = xTimerCreate("btnTmr", pdMS_TO_TICKS(BTN_WINDOW_MS),
+                               pdFALSE, NULL, btn_commit_cb);
 
     /* Initialise A2DP source */
     esp_a2d_source_init();

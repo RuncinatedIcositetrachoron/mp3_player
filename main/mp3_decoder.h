@@ -24,7 +24,7 @@
 /** FreeRTOS StreamBuffer capacity in bytes.
  *  48 KB ≈ 272 ms of stereo 44100-Hz 16-bit PCM – enough to absorb
  *  SD-card sector-read latency without a mutex. */
-#define STREAM_BUF_BYTES    (32 * 1024)
+#define STREAM_BUF_BYTES    (24 * 1024)
 
 /** Compressed MP3 input buffer size.
  *  16 KB holds ~40 MPEG frames, so the SPI bus is active only ~once per

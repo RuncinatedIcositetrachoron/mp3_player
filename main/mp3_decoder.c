@@ -41,7 +41,10 @@ static const char *TAG = "MP3_DEC";
 /* ============================================================
  * Module-private state
  * ============================================================ */
-static mp3dec_t             s_mp3dec;
+/* Module-private state
+ * s_mp3dec is heap-allocated inside mp3_decode_task to keep it out of BSS
+ * so it does not consume DRAM before BT initialises. */
+static mp3dec_t            *s_mp3dec_p      = NULL;
 static FILE                *s_audio_file    = NULL;  /* currently open file       */
 static char                 s_mp3_path[512];         /* path of current file      */
 static char                 s_next_path[512];        /* pending immediate switch  */
@@ -139,11 +142,21 @@ static void mp3_decode_task(void *arg)
         return;
     }
 
-    /* PCM scratch buffers declared static to avoid large stack frames.
-     * pcm_raw  – raw output from minimp3 (up to MINIMP3_MAX_SAMPLES_PER_FRAME)
-     * pcm_out  – after resampling (worst case: 48000→44100 adds ~10% frames) */
-    static int16_t pcm_raw[MINIMP3_MAX_SAMPLES_PER_FRAME];
-    static int16_t pcm_out[MINIMP3_MAX_SAMPLES_PER_FRAME * 2];
+    /* Heap-allocate PCM scratch buffers and the minimp3 decoder state here
+     * (rather than BSS) so they come from the D/IRAM heap pool and do not
+     * consume the limited BSS DRAM before Bluetooth initialises.
+     * pcm_raw – raw output from minimp3 (up to MINIMP3_MAX_SAMPLES_PER_FRAME)
+     * pcm_out – after resampling (worst case: 48000→44100 adds ~10% frames) */
+    s_mp3dec_p = (mp3dec_t *)malloc(sizeof(mp3dec_t));
+    int16_t *pcm_raw = (int16_t *)malloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t));
+    int16_t *pcm_out = (int16_t *)malloc(MINIMP3_MAX_SAMPLES_PER_FRAME * 2 * sizeof(int16_t));
+    if (!s_mp3dec_p || !pcm_raw || !pcm_out) {
+        ESP_LOGE(TAG, "OOM: decode buffers");
+        free(mp3_in); free(s_mp3dec_p); free(pcm_raw); free(pcm_out);
+        vTaskDelete(NULL);
+        return;
+    }
+    mp3dec_init(s_mp3dec_p);
 
     /* Sliding window into mp3_in:
      *   valid compressed data = mp3_in[mp3_in_ofs .. mp3_in_ofs + mp3_in_len - 1]
@@ -173,7 +186,7 @@ static void mp3_decode_task(void *arg)
                 ESP_LOGE(TAG, "Track change: cannot open %s", s_mp3_path);
             } else {
                 xStreamBufferReset(s_stream_buf);
-                mp3dec_init(&s_mp3dec);
+                mp3dec_init(s_mp3dec_p);
                 mp3_in_ofs = 0; mp3_in_len = 0;
                 reported   = false;
                 ESP_LOGI(TAG, "Now playing: %s", s_mp3_path);
@@ -211,7 +224,7 @@ static void mp3_decode_task(void *arg)
                     s_audio_file = fopen(next, "rb");
                     if (s_audio_file) {
                         strncpy(s_mp3_path, next, sizeof(s_mp3_path) - 1);
-                        mp3dec_init(&s_mp3dec);
+                        mp3dec_init(s_mp3dec_p);
                         mp3_in_ofs = 0; mp3_in_len = 0;
                         reported   = false;
                         continue;
@@ -222,7 +235,7 @@ static void mp3_decode_task(void *arg)
                 /* Default: rewind current track */
                 ESP_LOGI(TAG, "EOF – rewinding %s", s_mp3_path);
                 rewind(s_audio_file);
-                mp3dec_init(&s_mp3dec);
+                mp3dec_init(s_mp3dec_p);
                 mp3_in_ofs = 0; mp3_in_len = 0;
                 continue;
             }
@@ -236,7 +249,7 @@ static void mp3_decode_task(void *arg)
         }
 
         /* ---- Decode one MPEG frame ---- */
-        int samples = mp3dec_decode_frame(&s_mp3dec,
+        int samples = mp3dec_decode_frame(s_mp3dec_p,
                                           mp3_in + mp3_in_ofs, mp3_in_len,
                                           pcm_raw, &info);
 
@@ -307,7 +320,6 @@ StreamBufferHandle_t mp3_decoder_init(void)
         ESP_LOGE(TAG, "StreamBuffer alloc failed (%d B)", STREAM_BUF_BYTES);
         return NULL;
     }
-    mp3dec_init(&s_mp3dec);
     return s_stream_buf;
 }
 
@@ -327,7 +339,6 @@ bool mp3_decoder_start_task(const char *mp3_path)
         ESP_LOGE(TAG, "Cannot open %s", s_mp3_path);
         return false;
     }
-    mp3dec_init(&s_mp3dec);
     ESP_LOGI(TAG, "Opened: %s", s_mp3_path);
 
     /* Pin to Core 1, away from the BT stack (Core 0).

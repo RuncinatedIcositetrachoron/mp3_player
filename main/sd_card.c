@@ -27,6 +27,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdspi_host.h"
@@ -78,12 +79,6 @@ static char *trim(char *s)
     char *end = s + strlen(s) - 1;
     while (end > s && isspace((unsigned char)*end)) *end-- = '\0';
     return s;
-}
-
-/** qsort comparator – case-insensitive alphabetical order */
-static int cmp_paths(const void *a, const void *b)
-{
-    return strcasecmp((const char *)a, (const char *)b);
 }
 
 /**
@@ -212,12 +207,17 @@ static int scan_alphabetical(void)
 
     int n = s_playlist_count;
 
-    /* Sort so the order is deterministic regardless of FAT entry order */
-    if (n > 1) {
-        qsort(s_playlist, (size_t)n, sizeof(s_playlist[0]), cmp_paths);
+    /* Shuffle with Fisher-Yates so playback order is random each boot */
+    for (int i = n - 1; i > 0; i--) {
+        int j = (int)(esp_random() % (uint32_t)(i + 1));
+        /* swap entries i and j */
+        char tmp[SD_PATH_MAX];
+        memcpy(tmp,              s_playlist[i], SD_PATH_MAX);
+        memcpy(s_playlist[i],   s_playlist[j], SD_PATH_MAX);
+        memcpy(s_playlist[j],   tmp,            SD_PATH_MAX);
     }
 
-    ESP_LOGI(TAG, "Alphabetical scan: %d track(s)", n);
+    ESP_LOGI(TAG, "Alphabetical scan: %d track(s) (shuffled)", n);
     return n;
 }
 
