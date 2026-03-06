@@ -24,8 +24,8 @@
 #include <stddef.h>
 
 /** Maximum number of tracks held in the playlist. */
-#define SD_PLAYLIST_MAX  48   /* keep BSS small on ESP32 */
-#define SD_PATH_MAX      128  /* /sdcard/ + 8.3 name fits easily */
+#define SD_PLAYLIST_MAX  200  /* 200 × 128 B = 25 KB BSS – fine on ESP32 */
+#define SD_PATH_MAX      128  /* /sdcard/ + up to 119-char filename      */
 
 /**
  * Initialise the SPI bus and mount the FAT filesystem on the SD card.

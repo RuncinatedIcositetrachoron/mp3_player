@@ -99,13 +99,13 @@ static uint32_t                     s_pkt_cnt         = 0;
 static esp_avrc_rn_evt_cap_mask_t   s_avrc_peer_rn_cap;
 static TimerHandle_t                s_tmr;
 
-/* ---- Headphone button multi-click detection ---- */
-#define BTN_VOL_STEP        15   /* volume step on 0-127 AVRCP scale   */
-#define BTN_WINDOW_MS       500  /* multi-tap collection window (ms)   */
-static volatile int         s_btn_count = 0;    /* presses in current window      */
-static TimerHandle_t        s_btn_timer = NULL; /* one-shot commit timer          */
-static volatile bool        s_paused    = false;
-static uint8_t              s_avrc_vol  = 25;   /* current absolute volume 0-127  */
+/* ---- Headphone button detection ---- */
+#define BTN_VOL_STEP          10    /* volume step on 0-127 AVRCP scale        */
+#define BTN_QUICKRESUME_MS  1000    /* gap between presses to count as quick   */
+static volatile bool        s_paused          = false;
+static TickType_t           s_last_press_time  = 0;   /* tick of last button press      */
+static int                  s_quick_tap_count  = 0;   /* quick presses in current run   */
+static uint8_t              s_avrc_vol         = 40;  /* current absolute volume 0-127  */
 
 /* PLAY_STATUS notification: respond INTERIM when headphone registers, then
  * CHANGED after every toggle.  We deliberately do NOT advertise this via
@@ -608,20 +608,9 @@ static void bt_app_av_state_disconnecting_hdlr(uint16_t event, void *param)
  * ============================================================ */
 static void bt_btn_action_hdlr(uint16_t count, void *param)
 {
-    if (count == 1) {
-        s_paused = !s_paused;
-        ESP_LOGI(TAG_RC, "Button ×1 → %s", s_paused ? "PAUSED" : "RESUMED");
-    } else if (count == 2) {
-        s_avrc_vol = (s_avrc_vol >= BTN_VOL_STEP) ? (uint8_t)(s_avrc_vol - BTN_VOL_STEP) : 0;
-        ESP_LOGI(TAG_RC, "Button ×2 → VOL DOWN %d/127", s_avrc_vol);
-        esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE, s_avrc_vol);
-    } else if (count >= 3) {
-        s_avrc_vol = ((int)s_avrc_vol + BTN_VOL_STEP <= 127) ? (uint8_t)(s_avrc_vol + BTN_VOL_STEP) : 127;
-        ESP_LOGI(TAG_RC, "Button ×3 → VOL UP %d/127", s_avrc_vol);
-        esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE, s_avrc_vol);
-    }
-    /* Close the headphone's pending REGISTER_NOTIFICATION(PLAY_STATUS_CHANGE)
-     * transaction so it can send the next passthrough command. */
+    /* Used only by VOL_UP / VOL_DOWN inline handlers to flush the pending
+     * PLAY_STATUS CHANGED notification so the headphone can re-register
+     * and send further passthrough commands. */
     if (s_rn_play_registered) {
         esp_avrc_rn_param_t rn_param;
         rn_param.playback = s_paused ? ESP_AVRC_PLAYBACK_PAUSED
@@ -630,19 +619,6 @@ static void bt_btn_action_hdlr(uint16_t count, void *param)
                                 ESP_AVRC_RN_RSP_CHANGED, &rn_param);
         s_rn_play_registered = false;
     }
-}
-
-/* ============================================================
- * Button multi-click commit — fired BTN_WINDOW_MS after the last press.
- * Runs on the FreeRTOS timer-daemon task — must NOT call BT stack APIs.
- * Dispatches work to bt_app_task via bt_app_work_dispatch instead.
- * ============================================================ */
-static void btn_commit_cb(TimerHandle_t tmr)
-{
-    uint16_t count = (uint16_t)s_btn_count;
-    s_btn_count    = 0;
-    if (count > 0)
-        bt_app_work_dispatch(bt_btn_action_hdlr, count, NULL, 0, NULL);
 }
 
 /* ============================================================
@@ -662,7 +638,6 @@ static void bt_app_rc_tg_cb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t
     case ESP_AVRC_TG_PASSTHROUGH_CMD_EVT: {
         /* key_state: 0 = pressed, 1 = released – count only press edges */
         if (param->psth_cmd.key_state != 0) break;
-        if (!s_btn_timer) break;
 
         uint8_t key = param->psth_cmd.key_code;
         ESP_LOGI(TAG_RC, "TG button key=0x%02x", key);
@@ -683,12 +658,50 @@ static void bt_app_rc_tg_cb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t
             esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE, s_avrc_vol);
             bt_app_work_dispatch(bt_btn_action_hdlr, 0, NULL, 0, NULL);
         } else {
-            /* All other keys (PLAY, PAUSE, STOP, FORWARD …) feed the
-             * multi-click window: 1 press = pause/resume,
-             * 2 presses = vol down, 3+ presses = vol up */
-            s_btn_count++;
-            ESP_LOGI(TAG_RC, "TG button count=%d", s_btn_count);
-            xTimerReset(s_btn_timer, pdMS_TO_TICKS(10));
+            /* All other keys (PLAY, PAUSE, STOP, FORWARD …).
+             *
+             * Track how many presses arrive within BTN_QUICKRESUME_MS of
+             * each other.  The count drives the action:
+             *   ×1 – normal pause / resume
+             *   ×2 – vol down  (quick pause then resume)
+             *   ×3 – vol up + force unpause  (quick pause-resume-pause-resume) */
+            TickType_t now     = xTaskGetTickCount();
+            TickType_t elapsed = now - s_last_press_time;
+            if (elapsed >= pdMS_TO_TICKS(BTN_QUICKRESUME_MS))
+                s_quick_tap_count = 0;   /* gap too long – start a new run */
+            s_quick_tap_count++;
+            s_last_press_time = now;
+
+            /* Toggle pause as normal first. */
+            s_paused = !s_paused;
+
+            if (s_quick_tap_count == 2) {
+                /* Two quick presses: vol down.  Toggle left us playing. */
+                s_avrc_vol = (s_avrc_vol >= BTN_VOL_STEP)
+                             ? (uint8_t)(s_avrc_vol - BTN_VOL_STEP) : 0;
+                ESP_LOGI(TAG_RC, "Quick ×2 → VOL DOWN %d/127", s_avrc_vol);
+                esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE, s_avrc_vol);
+            } else if (s_quick_tap_count >= 3) {
+                /* Three quick presses: vol up + force unpause.
+                 * Increase amount is doubled to counteract previous vol-down. */
+                s_avrc_vol = ((int)s_avrc_vol + BTN_VOL_STEP * 2 <= 127)
+                             ? (uint8_t)(s_avrc_vol + BTN_VOL_STEP * 2) : 127;
+                s_paused   = false;   /* override the toggle – end up playing */
+                s_quick_tap_count = 0;   /* reset so next press is fresh */
+                ESP_LOGI(TAG_RC, "Quick ×3 → VOL UP %d/127 + RESUME", s_avrc_vol);
+                esp_avrc_ct_send_set_absolute_volume_cmd(TL_RN_VOLUME_CHANGE, s_avrc_vol);
+            } else {
+                ESP_LOGI(TAG_RC, "Button → %s", s_paused ? "PAUSED" : "RESUMED");
+            }
+
+            if (s_rn_play_registered) {
+                esp_avrc_rn_param_t rn_param;
+                rn_param.playback = s_paused ? ESP_AVRC_PLAYBACK_PAUSED
+                                             : ESP_AVRC_PLAYBACK_PLAYING;
+                esp_avrc_tg_send_rn_rsp(ESP_AVRC_RN_PLAY_STATUS_CHANGE,
+                                        ESP_AVRC_RN_RSP_CHANGED, &rn_param);
+                s_rn_play_registered = false;
+            }
         }
         break;
     }
@@ -880,10 +893,6 @@ static void bt_av_hdl_stack_evt(uint16_t event, void *p_param)
     esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &psth_set, ESP_AVRC_PT_CMD_BACKWARD);
     esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &psth_set, ESP_AVRC_PT_CMD_MUTE);
     ESP_ERROR_CHECK(esp_avrc_tg_set_psth_cmd_filter(ESP_AVRC_PSTH_FILTER_SUPPORTED_CMD, &psth_set));
-
-    /* One-shot 500 ms timer for button multi-click commit */
-    s_btn_timer = xTimerCreate("btnTmr", pdMS_TO_TICKS(BTN_WINDOW_MS),
-                               pdFALSE, NULL, btn_commit_cb);
 
     /* Initialise A2DP source */
     esp_a2d_source_init();
